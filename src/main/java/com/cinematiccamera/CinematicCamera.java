@@ -11,43 +11,63 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
-/** Automatische Cinematic-Kamera mit festen Einstellungen. Winkel in Grad. */
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Random;
+
+/** Automatische Cinematic-Kamera. Winkel in Grad. */
 public final class CinematicCamera {
     public static boolean active = false;
     /** Aktuelles Sichtfeld, wird vom GameRendererMixin verwendet. */
     public static double fov = 70.0;
 
     /**
-     * theta: Winkel um den Spieler (0 = hinter ihm, +90 = links, -90 = rechts, 180 = vor ihm)
-     * phi: Hoehenwinkel (89 = direkt von oben)
-     * dist: Abstand in Bloecken, fov: Sichtfeld,
-     * orbit: Kreisen in Grad/s, dolly: Abstandsaenderung in Bloecken/s, shake: leichtes Handkamera-Wackeln
+     * theta: Winkel um den Spieler (0 = hinter ihm, +90 = links, -90 = rechts, 180 = vor ihm),
+     *        gemessen von der Blickrichtung des Spielers zu Beginn der Einstellung
+     * phi: Hoehenwinkel (89 = direkt von oben), dist: Abstand in Bloecken, fov: Sichtfeld,
+     * orbit: Kreisen in Grad/s, dolly: Abstandsaenderung in Bloecken/s, shake: leichtes Wackeln,
+     * phiRate: Hoehenwinkel-Aenderung in Grad/s (Kamerakran), fovRate: Sichtfeld-Aenderung pro Sekunde,
+     * cut: true = harter Schnitt in die Einstellung, false = weicher Kameraflug
      */
     private record Shot(double theta, double phi, double dist, double fov,
-                        double orbit, double dolly, double shake) {}
+                        double orbit, double dolly, double shake,
+                        double phiRate, double fovRate, boolean cut) {}
 
     private static final Shot[] SHOTS = {
-        new Shot( 35, 32, 24, 60,  5,  0.6, 0.05),  // 0 Drohne, hoch und weit
-        new Shot(-90,  9, 13, 62, -2.5, -0.25, 0.08), // 1 Seite rechts
-        new Shot( 22,  7, 4.2, 82, -2, -0.18, 0.25), // 2 Nah am Spieler, Weitwinkel
-        new Shot(  0, 84, 22, 68,  7,  0.5, 0.03),  // 3 Von oben
-        new Shot( 90,  9, 13, 62,  2.5, -0.25, 0.08), // 4 Seite links
-        new Shot(165, -3,  6, 88, -4,  0.3, 0.15),  // 5 Heldenperspektive, tief von vorne
-        new Shot(180, 14, 16, 58,  0, -0.6, 0.10),  // 6 Von vorne, langsam heranfahrend
+        new Shot( 35, 40, 24, 60,  5,    0.6,  0.05, -1.5,  0.0, false), // 0 Drohne, hoch und weit, sinkt langsam
+        new Shot(-90,  9, 13, 62, -2.5, -0.25, 0.08,  0.0,  0.0, false), // 1 Seite rechts
+        new Shot( 22,  7, 4.2, 84, -2,  -0.18, 0.25,  0.0, -1.0, false), // 2 Nah am Spieler, Weitwinkel
+        new Shot(  0, 84, 22, 68,  7,    0.5,  0.03,  0.0,  0.0, false), // 3 Von oben
+        new Shot( 90,  9, 13, 62,  2.5, -0.25, 0.08,  0.0,  0.0, false), // 4 Seite links
+        new Shot(165, -3,  6, 88, -4,    0.3,  0.15,  1.0, -1.5, true ), // 5 Heldenperspektive, tief von vorne
+        new Shot( 60,  5, 12, 66,  4,    0.2,  0.05,  5.0,  0.0, false), // 6 Kamerakran, steigt auf
+        new Shot(180, 14, 16, 58,  0,   -0.6,  0.10,  0.0,  0.0, false), // 7 Von vorne, faehrt heran
+        new Shot(150,  8,  6, 90,  1.5,  0.8,  0.06,  0.0, -4.4, true ), // 8 Vertigo (Dolly-Zoom)
+        new Shot(  0, 12,  8, 68, 14,    0.8,  0.04,  4.5,  0.0, false), // 9 Aufsteigende Spirale
     };
     private static final int SHOT_RIGHT = 1, SHOT_NEAR = 2, SHOT_TOP = 3, SHOT_LEFT = 4;
     private static final double SHOT_SECONDS = 10.0;
+    private static final double TRANSITION = 1.1; // Sekunden fuer weiche Kamerafluege
 
     private static boolean init = false;
     private static boolean auto = true;
+    private static boolean needRef = false;
+    private static boolean snap = false;
+    private static boolean prevHudHidden = false;
     private static int shot = 0;
     private static double shotTime = 0;
     private static double clock = 0;
 
-    private static double curTheta, curPhi, curDist, curShake, heading, clip, lastYaw;
+    private static double curTheta, curPhi, curDist, curShake, refHeading, clip, lastYaw;
+    private static double fx, fy, fz; // weich nachgefuehrter Blickpunkt
     private static double zoom = 1.0;
     private static long lastNanos = 0;
+    private static final double[] vel = new double[5];  // Geschwindigkeiten der Federn
+    private static final double[] fvel = new double[3];
     private static final boolean[] arrowDown = new boolean[4];
+    private static final ArrayList<Integer> bag = new ArrayList<>();
+    private static final Random rng = new Random();
 
     private CinematicCamera() {}
 
@@ -58,6 +78,13 @@ public final class CinematicCamera {
     }
 
     public static void setActive(boolean value) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (value && !active) {
+            prevHudHidden = mc.options.hudHidden;
+            mc.options.hudHidden = true;       // HUD aus fuer saubere Aufnahmen (F1 blendet es wieder ein)
+        } else if (!value && active) {
+            mc.options.hudHidden = prevHudHidden;
+        }
         active = value;
         init = false;
     }
@@ -78,13 +105,35 @@ public final class CinematicCamera {
         return InputUtil.isKeyPressed(w, key);
     }
 
-    private static double lerpAngle(double cur, double tgt, double a) {
-        return cur + MathHelper.wrapDegrees(tgt - cur) * a;
+    /** Kritisch gedaempfte Feder (wie SmoothDamp): sanftes Anfahren und Abbremsen. */
+    private static double sd(double cur, double target, double[] v, int i, double smoothTime, double dt) {
+        if (dt <= 0) return cur;
+        double omega = 2.0 / smoothTime;
+        double x = omega * dt;
+        double ex = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+        double change = cur - target;
+        double temp = (v[i] + omega * change) * dt;
+        v[i] = (v[i] - omega * temp) * ex;
+        return target + (change + temp) * ex;
     }
 
     private static void select(int index) {
         shot = index;
         shotTime = 0;
+        needRef = true;
+        snap = SHOTS[index].cut();
+    }
+
+    /** Zufaellige Reihenfolge ohne Wiederholung, bis alle Einstellungen einmal dran waren. */
+    private static int nextShot() {
+        while (true) {
+            if (bag.isEmpty()) {
+                for (int i = 0; i < SHOTS.length; i++) bag.add(i);
+                Collections.shuffle(bag, rng);
+            }
+            int next = bag.remove(bag.size() - 1);
+            if (next != shot) return next;
+        }
     }
 
     /** Liefert {x, y, z, yaw, pitch} der Renderkamera. */
@@ -94,18 +143,27 @@ public final class CinematicCamera {
         double dt = init ? Math.min(0.1, (now - lastNanos) / 1.0e9) : 0.0;
         lastNanos = now;
 
+        Vec3d p = e.getLerpedPos(tickDelta);
+        double px = p.x, py = p.y + e.getHeight() * 0.6, pz = p.z;
+
         if (!init) {
             init = true;
             shot = 0;
             shotTime = 0;
-            heading = e.getYaw();
+            needRef = false;
+            snap = false;
+            refHeading = e.getYaw();
             Shot s = SHOTS[0];
-            curTheta = heading + s.theta();
+            curTheta = refHeading + s.theta();
             curPhi = s.phi();
             curDist = s.dist() * zoom;
             curShake = s.shake();
             fov = s.fov();
             clip = 1.0;
+            fx = px; fy = py; fz = pz;
+            Arrays.fill(vel, 0);
+            Arrays.fill(fvel, 0);
+            bag.clear();
         }
         clock += dt;
         shotTime += dt;
@@ -124,32 +182,54 @@ public final class CinematicCamera {
 
         // Automatischer Wechsel nach 10 Sekunden
         if (auto && shotTime >= SHOT_SECONDS) {
-            select((shot + 1) % SHOTS.length);
+            select(nextShot());
         }
 
-        // Referenzrichtung: Laufrichtung des Spielers, langsam nachgefuehrt
-        Vec3d v = e.getVelocity();
-        if (v.x * v.x + v.z * v.z > 0.0009) {
-            double motionYaw = Math.toDegrees(Math.atan2(-v.x, v.z));
-            heading = lerpAngle(heading, motionYaw, 1 - Math.exp(-dt * 1.2));
+        // Bezugsrichtung wird nur einmal zu Beginn jeder Einstellung festgelegt.
+        // Danach laeuft die Kamera unabhaengig davon weiter, ob und wohin sich der Spieler bewegt.
+        if (needRef) {
+            needRef = false;
+            Vec3d v = e.getVelocity();
+            refHeading = (v.x * v.x + v.z * v.z > 0.0009)
+                    ? Math.toDegrees(Math.atan2(-v.x, v.z))
+                    : e.getYaw();
         }
 
         Shot s = SHOTS[shot];
-        double t = shotTime;
-        double tgtTheta = heading + s.theta() + s.orbit() * t;
-        double tgtPhi = MathHelper.clamp(s.phi(), -15, 89);
-        double tgtDist = Math.max(1.5, (s.dist() + s.dolly() * Math.min(t, SHOT_SECONDS)) * zoom);
+        double t = Math.min(shotTime, SHOT_SECONDS);
+        double tgtTheta = refHeading + s.theta() + s.orbit() * shotTime;
+        double tgtPhi = MathHelper.clamp(s.phi() + s.phiRate() * t, -15, 89);
+        double tgtDist = Math.max(1.5, (s.dist() + s.dolly() * t) * zoom);
+        double tgtFov = MathHelper.clamp(s.fov() + s.fovRate() * t, 30, 110);
 
-        // Weiche Uebergaenge zwischen den Ansichten (ca. 1,5 Sekunden Kamerafahrt)
-        double a = 1 - Math.exp(-dt * 2.2);
-        curTheta = lerpAngle(curTheta, tgtTheta, a);
-        curPhi += (tgtPhi - curPhi) * a;
-        curDist += (tgtDist - curDist) * a;
-        curShake += (s.shake() - curShake) * a;
-        fov += (s.fov() - fov) * a;
+        if (snap) {
+            // Harter Schnitt: sofort in die neue Einstellung
+            snap = false;
+            curTheta = tgtTheta; curPhi = tgtPhi; curDist = tgtDist;
+            fov = tgtFov; curShake = s.shake();
+            Arrays.fill(vel, 0);
+        } else {
+            // Sanfter Kameraflug mit Ease-In/Ease-Out
+            double tgtThetaNear = curTheta - MathHelper.wrapDegrees(curTheta - tgtTheta);
+            curTheta = sd(curTheta, tgtThetaNear, vel, 0, TRANSITION, dt);
+            curPhi = sd(curPhi, tgtPhi, vel, 1, TRANSITION, dt);
+            curDist = sd(curDist, tgtDist, vel, 2, TRANSITION, dt);
+            fov = sd(fov, tgtFov, vel, 3, TRANSITION, dt);
+            curShake = sd(curShake, s.shake(), vel, 4, TRANSITION, dt);
+        }
 
-        Vec3d p = e.getLerpedPos(tickDelta);
-        double tx = p.x, ty = p.y + e.getHeight() * 0.6, tz = p.z;
+        // Blickpunkt folgt dem Spieler mit leichter Traegheit (wirkt wie eine gefuehrte Kamera)
+        double ddx = px - fx, ddy = py - fy, ddz = pz - fz;
+        if (ddx * ddx + ddy * ddy + ddz * ddz > 100.0) {
+            fx = px; fy = py; fz = pz;
+            Arrays.fill(fvel, 0);
+        } else {
+            fx = sd(fx, px, fvel, 0, 0.18, dt);
+            fy = sd(fy, py, fvel, 1, 0.25, dt);
+            fz = sd(fz, pz, fvel, 2, 0.18, dt);
+        }
+
+        double tx = fx, ty = fy, tz = fz;
         double th = Math.toRadians(curTheta), ph = Math.toRadians(curPhi);
         double cx = tx + curDist * Math.sin(th) * Math.cos(ph);
         double cy = ty + curDist * Math.sin(ph);
