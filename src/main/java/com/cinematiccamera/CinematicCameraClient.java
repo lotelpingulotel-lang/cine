@@ -13,22 +13,16 @@ public class CinematicCameraClient implements ClientModInitializer {
         KeyBinding toggle = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.cinematiccamera.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F8,
                 "key.categories.cinematiccamera"));
-        KeyBinding orbit = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.cinematiccamera.orbit", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F6,
-                "key.categories.cinematiccamera"));
-        KeyBinding follow = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.cinematiccamera.follow", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F7,
+        KeyBinding auto = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.cinematiccamera.auto", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F6,
                 "key.categories.cinematiccamera"));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (toggle.wasPressed()) {
                 CinematicCamera.toggle(client);
             }
-            while (orbit.wasPressed()) {
-                if (CinematicCamera.active) CinematicCamera.toggleOrbit(client);
-            }
-            while (follow.wasPressed()) {
-                if (CinematicCamera.active) CinematicCamera.toggleFollow(client);
+            while (auto.wasPressed()) {
+                if (CinematicCamera.active) CinematicCamera.toggleAuto(client);
             }
             if (CinematicCamera.active && (client.world == null || client.player == null)) {
                 CinematicCamera.setActive(false);

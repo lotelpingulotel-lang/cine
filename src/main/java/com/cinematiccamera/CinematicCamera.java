@@ -4,25 +4,50 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.entity.Entity;
 import net.minecraft.text.Text;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
-/** Zustand und Berechnung der Cinematic Camera. Winkel in Grad. */
+/** Automatische Cinematic-Kamera mit festen Einstellungen. Winkel in Grad. */
 public final class CinematicCamera {
     public static boolean active = false;
+    /** Aktuelles Sichtfeld, wird vom GameRendererMixin verwendet. */
+    public static double fov = 70.0;
+
+    /**
+     * theta: Winkel um den Spieler (0 = hinter ihm, +90 = links, -90 = rechts, 180 = vor ihm)
+     * phi: Hoehenwinkel (89 = direkt von oben)
+     * dist: Abstand in Bloecken, fov: Sichtfeld,
+     * orbit: Kreisen in Grad/s, dolly: Abstandsaenderung in Bloecken/s, shake: leichtes Handkamera-Wackeln
+     */
+    private record Shot(double theta, double phi, double dist, double fov,
+                        double orbit, double dolly, double shake) {}
+
+    private static final Shot[] SHOTS = {
+        new Shot( 35, 32, 24, 60,  5,  0.6, 0.05),  // 0 Drohne, hoch und weit
+        new Shot(-90,  9, 13, 62, -2.5, -0.25, 0.08), // 1 Seite rechts
+        new Shot( 22,  7, 4.2, 82, -2, -0.18, 0.25), // 2 Nah am Spieler, Weitwinkel
+        new Shot(  0, 84, 22, 68,  7,  0.5, 0.03),  // 3 Von oben
+        new Shot( 90,  9, 13, 62,  2.5, -0.25, 0.08), // 4 Seite links
+        new Shot(165, -3,  6, 88, -4,  0.3, 0.15),  // 5 Heldenperspektive, tief von vorne
+        new Shot(180, 14, 16, 58,  0, -0.6, 0.10),  // 6 Von vorne, langsam heranfahrend
+    };
+    private static final int SHOT_RIGHT = 1, SHOT_NEAR = 2, SHOT_TOP = 3, SHOT_LEFT = 4;
+    private static final double SHOT_SECONDS = 10.0;
 
     private static boolean init = false;
-    private static boolean follow = false;
-    private static boolean autoOrbit = false;
+    private static boolean auto = true;
+    private static int shot = 0;
+    private static double shotTime = 0;
+    private static double clock = 0;
 
-    // Aktuelle (geglaettete) und Ziel-Werte
-    private static double curTheta, curPhi, curDist, curH;
-    private static double offset, tgtPhi, tgtDist, tgtH;
-    private static double heading;
-    private static double lastYaw = 0;
+    private static double curTheta, curPhi, curDist, curShake, heading, clip, lastYaw;
+    private static double zoom = 1.0;
     private static long lastNanos = 0;
-    private static final boolean[] kpDown = new boolean[6];
+    private static final boolean[] arrowDown = new boolean[4];
 
     private CinematicCamera() {}
 
@@ -35,31 +60,18 @@ public final class CinematicCamera {
     public static void setActive(boolean value) {
         active = value;
         init = false;
-        if (!value) {
-            follow = false;
-            autoOrbit = false;
-        }
     }
 
-    public static void toggleOrbit(MinecraftClient mc) {
-        autoOrbit = !autoOrbit;
+    public static void toggleAuto(MinecraftClient mc) {
+        auto = !auto;
+        shotTime = 0;
         if (mc.player != null) {
-            mc.player.sendMessage(Text.literal(autoOrbit ? "Auto-Orbit: AN" : "Auto-Orbit: AUS"), true);
+            mc.player.sendMessage(Text.literal(auto ? "Automatischer Wechsel: AN" : "Automatischer Wechsel: AUS"), true);
         }
-    }
-
-    public static void toggleFollow(MinecraftClient mc) {
-        if (mc.player == null) return;
-        double oldBase = follow ? heading : 0;
-        follow = !follow;
-        if (follow) heading = mc.player.getYaw();
-        double newBase = follow ? heading : 0;
-        offset += oldBase - newBase;
-        mc.player.sendMessage(Text.literal(follow ? "Folgemodus: AN" : "Folgemodus: AUS"), true);
     }
 
     public static void scroll(double amount) {
-        tgtDist = MathHelper.clamp(tgtDist * Math.pow(0.88, amount), 0.6, 80.0);
+        zoom = MathHelper.clamp(zoom * Math.pow(0.9, amount), 0.4, 2.5);
     }
 
     private static boolean down(long w, int key) {
@@ -70,15 +82,12 @@ public final class CinematicCamera {
         return cur + MathHelper.wrapDegrees(tgt - cur) * a;
     }
 
-    private static void preset(Entity e, int idx, double delta, double phi, double dist) {
-        double base = follow ? heading : 0;
-        offset = (e.getYaw() + delta) - base;
-        tgtPhi = phi;
-        tgtDist = dist;
-        tgtH = 0;
+    private static void select(int index) {
+        shot = index;
+        shotTime = 0;
     }
 
-    /** Liefert {x, y, z, yaw, pitch} der Renderkamera oder null. */
+    /** Liefert {x, y, z, yaw, pitch} der Renderkamera. */
     public static double[] compute(Entity e, float tickDelta) {
         MinecraftClient mc = MinecraftClient.getInstance();
         long now = System.nanoTime();
@@ -87,73 +96,97 @@ public final class CinematicCamera {
 
         if (!init) {
             init = true;
-            offset = e.getYaw();            // Start: hinter dem Spieler
-            tgtPhi = 20; tgtDist = 5; tgtH = 0;
-            curTheta = offset; curPhi = tgtPhi; curDist = tgtDist; curH = tgtH;
+            shot = 0;
+            shotTime = 0;
             heading = e.getYaw();
+            Shot s = SHOTS[0];
+            curTheta = heading + s.theta();
+            curPhi = s.phi();
+            curDist = s.dist() * zoom;
+            curShake = s.shake();
+            fov = s.fov();
+            clip = 1.0;
         }
+        clock += dt;
+        shotTime += dt;
 
+        // Pfeiltasten waehlen eine feste Ansicht (einmal druecken, nicht halten)
         long w = mc.getWindow().getHandle();
-        boolean input = mc.currentScreen == null && mc.isWindowFocused();
-
-        if (input) {
-            if (down(w, GLFW.GLFW_KEY_LEFT))  offset += 90 * dt;
-            if (down(w, GLFW.GLFW_KEY_RIGHT)) offset -= 90 * dt;
-            if (down(w, GLFW.GLFW_KEY_UP))    tgtPhi += 45 * dt;
-            if (down(w, GLFW.GLFW_KEY_DOWN))  tgtPhi -= 45 * dt;
-            if (down(w, GLFW.GLFW_KEY_PAGE_UP))   tgtH += 8 * dt;
-            if (down(w, GLFW.GLFW_KEY_PAGE_DOWN)) tgtH -= 8 * dt;
-
-            int[] keys = {GLFW.GLFW_KEY_KP_1, GLFW.GLFW_KEY_KP_2, GLFW.GLFW_KEY_KP_3,
-                          GLFW.GLFW_KEY_KP_4, GLFW.GLFW_KEY_KP_5, GLFW.GLFW_KEY_KP_6};
+        if (mc.currentScreen == null && mc.isWindowFocused()) {
+            int[] keys = {GLFW.GLFW_KEY_UP, GLFW.GLFW_KEY_LEFT, GLFW.GLFW_KEY_RIGHT, GLFW.GLFW_KEY_DOWN};
+            int[] targets = {SHOT_TOP, SHOT_LEFT, SHOT_RIGHT, SHOT_NEAR};
             for (int i = 0; i < keys.length; i++) {
                 boolean d = down(w, keys[i]);
-                if (d && !kpDown[i]) {
-                    switch (i) {
-                        case 0 -> preset(e, i, 0, 89, 8);      // von oben
-                        case 1 -> preset(e, i, 90, 8, 5);      // seitlich
-                        case 2 -> preset(e, i, 180, 10, 5);    // von vorne
-                        case 3 -> preset(e, i, 0, 12, 5);      // von hinten
-                        case 4 -> preset(e, i, 135, 40, 9);    // schraeg von oben
-                        default -> preset(e, i, 0, 20, 5);     // Reset
-                    }
-                }
-                kpDown[i] = d;
+                if (d && !arrowDown[i]) select(targets[i]);
+                arrowDown[i] = d;
             }
         }
 
-        if (autoOrbit) offset += 25 * dt;
-
-        if (follow) {
-            Vec3d v = e.getVelocity();
-            if (v.x * v.x + v.z * v.z > 0.0009) {
-                double motionYaw = Math.toDegrees(Math.atan2(-v.x, v.z));
-                heading = lerpAngle(heading, motionYaw, 1 - Math.exp(-dt * 1.5));
-            }
+        // Automatischer Wechsel nach 10 Sekunden
+        if (auto && shotTime >= SHOT_SECONDS) {
+            select((shot + 1) % SHOTS.length);
         }
 
-        tgtPhi = MathHelper.clamp(tgtPhi, -15, 89);
-        tgtH = MathHelper.clamp(tgtH, -8, 64);
-        double tgtTheta = (follow ? heading : 0) + offset;
+        // Referenzrichtung: Laufrichtung des Spielers, langsam nachgefuehrt
+        Vec3d v = e.getVelocity();
+        if (v.x * v.x + v.z * v.z > 0.0009) {
+            double motionYaw = Math.toDegrees(Math.atan2(-v.x, v.z));
+            heading = lerpAngle(heading, motionYaw, 1 - Math.exp(-dt * 1.2));
+        }
 
-        double a = 1 - Math.exp(-dt * 10);
+        Shot s = SHOTS[shot];
+        double t = shotTime;
+        double tgtTheta = heading + s.theta() + s.orbit() * t;
+        double tgtPhi = MathHelper.clamp(s.phi(), -15, 89);
+        double tgtDist = Math.max(1.5, (s.dist() + s.dolly() * Math.min(t, SHOT_SECONDS)) * zoom);
+
+        // Weiche Uebergaenge zwischen den Ansichten (ca. 1,5 Sekunden Kamerafahrt)
+        double a = 1 - Math.exp(-dt * 2.2);
         curTheta = lerpAngle(curTheta, tgtTheta, a);
         curPhi += (tgtPhi - curPhi) * a;
         curDist += (tgtDist - curDist) * a;
-        curH += (tgtH - curH) * a;
+        curShake += (s.shake() - curShake) * a;
+        fov += (s.fov() - fov) * a;
 
         Vec3d p = e.getLerpedPos(tickDelta);
         double tx = p.x, ty = p.y + e.getHeight() * 0.6, tz = p.z;
         double th = Math.toRadians(curTheta), ph = Math.toRadians(curPhi);
         double cx = tx + curDist * Math.sin(th) * Math.cos(ph);
-        double cy = ty + curDist * Math.sin(ph) + curH;
+        double cy = ty + curDist * Math.sin(ph);
         double cz = tz - curDist * Math.cos(th) * Math.cos(ph);
+
+        // Nicht durch Bloecke filmen: Kamera heranziehen, wenn etwas im Weg ist
+        Vec3d from = new Vec3d(tx, ty, tz);
+        Vec3d to = new Vec3d(cx, cy, cz);
+        double total = from.distanceTo(to);
+        double f = 1.0;
+        if (mc.world != null && total > 0.01) {
+            BlockHitResult hit = mc.world.raycast(new RaycastContext(from, to,
+                    RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, e));
+            if (hit.getType() != HitResult.Type.MISS) {
+                double hd = from.distanceTo(hit.getPos());
+                f = MathHelper.clamp((hd - 0.5) / total, 0.08, 1.0);
+            }
+        }
+        if (f < clip) {
+            clip = f;
+        } else {
+            clip += (f - clip) * (1 - Math.exp(-dt * 2.5));
+        }
+        cx = tx + (cx - tx) * clip;
+        cy = ty + (cy - ty) * clip;
+        cz = tz + (cz - tz) * clip;
 
         double dx = tx - cx, dy = ty - cy, dz = tz - cz;
         double hor = Math.sqrt(dx * dx + dz * dz);
         double yaw = hor < 1.0e-3 ? lastYaw : Math.toDegrees(Math.atan2(-dx, dz));
         double pitch = -Math.toDegrees(Math.atan2(dy, hor));
         lastYaw = yaw;
+
+        // Leichtes Handkamera-Wackeln
+        yaw += curShake * (Math.sin(clock * 1.3) + 0.6 * Math.sin(clock * 2.9));
+        pitch += curShake * (Math.sin(clock * 1.7 + 1.0) + 0.6 * Math.sin(clock * 3.3));
+
         return new double[] {cx, cy, cz, yaw, pitch};
     }
 }
