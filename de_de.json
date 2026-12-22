@@ -1,5 +1,8 @@
 {
   "key.cinematiccamera.toggle": "Cinematic Camera an/aus",
   "key.cinematiccamera.auto": "Automatischer Perspektivwechsel an/aus",
+  "key.cinematiccamera.menu": "Aufnahme-Menü / Start-Stopp in der Kamerafahrt",
+  "key.cinematiccamera.pause": "Aufnahme pausieren",
+  "key.cinematiccamera.zoom": "Zoom-Stoß",
   "key.categories.cinematiccamera": "Cinematic Camera"
 }
