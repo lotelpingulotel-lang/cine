@@ -1,5 +1,10 @@
 package com.cinematiccamera.recording;
 
+import com.cinematiccamera.CameraScreen;
+import com.cinematiccamera.CinematicCamera;
+import com.cinematiccamera.RecordingScreen;
+import com.cinematiccamera.Settings;
+import net.minecraft.SharedConstants;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gl.Framebuffer;
 import net.minecraft.client.texture.NativeImage;
@@ -19,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -26,33 +32,35 @@ import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * Nimmt das fertig gerenderte Spielbild (wie auf dem Bildschirm) als Video auf
- * und optional das Mikrofon als separate WAV-Datei.
+ * und optional das Mikrofon (im Video und als separate WAV-Datei).
+ * Waehrend die Aufnahme-Menues offen sind, wird automatisch pausiert.
  */
 public final class Recorder {
     public enum State { IDLE, COUNTDOWN, RECORDING, FINISHING }
 
     public static volatile State state = State.IDLE;
-    public static int fps = 30;
-    public static float quality = 0.75f;
-    public static boolean useMic = true;
 
     private static final int MAX_PENDING = 6;
 
     private record Frame(byte[] jpeg, int width, int height) {}
     private record Job(long index, Future<Frame> frame) {}
+    private record AudioChunk(byte[] data, long endNanos) {}
     private static final Job POISON = new Job(-1, null);
 
-    private static int countdown;
-    private static int recFps;
-    private static Path dir;
+    private static int countdown, recFps, recOutHeight, titleTicks;
+    private static Path dir, videoFile;
     private static ExecutorService encoders;
     private static LinkedBlockingQueue<Job> queue;
     private static Thread writerThread;
     private static WavRecorder wav;
-    private static long startNanos;
-    private static long lastIndex;
-    private static boolean firstFrame;
-    private static volatile boolean limitReached;
+    private static final ConcurrentLinkedQueue<AudioChunk> audioQueue = new ConcurrentLinkedQueue<>();
+    private static boolean recAudio;
+    private static volatile long startNanos, cutoffNanos;
+    private static volatile long lastIndex = -1;
+    private static long pauseStart;
+    private static boolean firstFrame, titleSet;
+    private static volatile boolean limitReached, userPaused, audioPaused;
+    private static volatile long skipped, captured;
 
     static {
         ImageIO.setUseCache(false);
@@ -64,12 +72,37 @@ public final class Recorder {
         if (mc.player != null) mc.player.sendMessage(Text.literal(msg), true);
     }
 
-    /** Startet mit 3 Sekunden Vorlauf, damit die Einblendung nicht im Video landet. */
+    // ---------- Status fuer das Menue ----------
+    public static boolean isPaused() { return userPaused; }
+    public static long elapsedSeconds() {
+        return recFps > 0 && lastIndex >= 0 ? (lastIndex + 1) / recFps : 0;
+    }
+    public static long fileBytes() {
+        Path f = videoFile;
+        return f != null ? f.toFile().length() : 0;
+    }
+    public static long skippedFrames() { return skipped; }
+    public static long capturedFrames() { return captured; }
+
+    public static String timeString(long sec) {
+        return String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
+    }
+
+    // ---------- Steuerung ----------
+    /** Normal: 3 Sekunden Vorlauf. In der Kamerafahrt (keine Einblendungen sichtbar): fast sofort. */
     public static void start(MinecraftClient mc) {
         if (state != State.IDLE) return;
+        Settings.save();
         state = State.COUNTDOWN;
-        countdown = 64;
-        send(mc, "Aufnahme startet in 3 Sekunden (F9 beendet sie)");
+        boolean ride = CinematicCamera.active;
+        countdown = ride ? 5 : 64;
+        if (!ride) send(mc, "Aufnahme startet in 3 Sekunden (F9: Menü, F10: Pause)");
+    }
+
+    public static void togglePause(MinecraftClient mc) {
+        if (state != State.RECORDING) return;
+        userPaused = !userPaused;
+        send(mc, userPaused ? "Aufnahme pausiert" : "Aufnahme läuft weiter");
     }
 
     public static void tick(MinecraftClient mc) {
@@ -80,6 +113,18 @@ public final class Recorder {
             limitReached = false;
             stop(mc);
         }
+        if (state == State.RECORDING) {
+            // Anzeige in der Fensterleiste (nicht im Video sichtbar)
+            if (++titleTicks >= 20) {
+                titleTicks = 0;
+                mc.getWindow().setTitle("Minecraft  \u25CF REC " + timeString(elapsedSeconds())
+                        + (userPaused ? "  (Pause)" : ""));
+                titleSet = true;
+            }
+        } else if (titleSet && state == State.IDLE) {
+            titleSet = false;
+            mc.getWindow().setTitle("Minecraft " + SharedConstants.getGameVersion().getName());
+        }
     }
 
     private static void beginCapture(MinecraftClient mc) {
@@ -87,6 +132,7 @@ public final class Recorder {
             String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
             dir = mc.runDirectory.toPath().resolve("cinematic-recordings").resolve(ts);
             Files.createDirectories(dir);
+            videoFile = dir.resolve("video.avi");
             queue = new LinkedBlockingQueue<>();
             int n = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
             encoders = Executors.newFixedThreadPool(n, r -> {
@@ -94,16 +140,27 @@ public final class Recorder {
                 t.setDaemon(true);
                 return t;
             });
-            recFps = fps;
+            recFps = Settings.fps;
+            recOutHeight = Settings.outHeight;
             wav = null;
-            if (useMic) {
+            audioQueue.clear();
+            userPaused = false;
+            audioPaused = false;
+            pauseStart = 0;
+            skipped = 0;
+            captured = 0;
+            if (Settings.useMic) {
                 try {
-                    wav = WavRecorder.start(dir.resolve("voice.wav").toFile());
+                    wav = WavRecorder.start(dir.resolve("voice.wav").toFile(), Settings.micIndex,
+                            (d, t) -> {
+                                if (!audioPaused) audioQueue.add(new AudioChunk(d, t));
+                            });
                 } catch (Exception ex) {
                     wav = null;
-                    send(mc, "Mikrofon nicht verfuegbar, Aufnahme ohne Ton");
+                    send(mc, "Mikrofon nicht verfügbar, Aufnahme ohne Ton");
                 }
             }
+            recAudio = wav != null;
             firstFrame = true;
             lastIndex = -1;
             limitReached = false;
@@ -122,8 +179,24 @@ public final class Recorder {
     public static void onFrame(MinecraftClient mc) {
         if (state != State.RECORDING) return;
         long now = System.nanoTime();
+
+        // Pause (Taste F10) oder geoeffnetes Aufnahme-Menue: nichts aufnehmen, Zeitachse anhalten
+        boolean pausedNow = userPaused
+                || mc.currentScreen instanceof RecordingScreen
+                || mc.currentScreen instanceof CameraScreen;
+        audioPaused = pausedNow;
+        if (pausedNow) {
+            if (pauseStart == 0) pauseStart = now;
+            return;
+        }
+        if (pauseStart != 0) {
+            startNanos += now - pauseStart;
+            pauseStart = 0;
+        }
+
         if (firstFrame) {
             startNanos = now;
+            cutoffNanos = now;
             firstFrame = false;
         }
         long idx = (now - startNanos) * recFps / 1_000_000_000L;
@@ -137,11 +210,14 @@ public final class Recorder {
         } catch (Exception ex) {
             return;
         }
+        if (lastIndex >= 0 && idx > lastIndex + 1) skipped += idx - lastIndex - 1;
+        captured++;
         lastIndex = idx;
-        final float q = quality;
+        final float q = Settings.quality;
+        final int outH = recOutHeight;
         Future<Frame> fut = encoders.submit(() -> {
             try {
-                return encode(img, q);
+                return encode(img, q, outH);
             } finally {
                 img.close();
             }
@@ -149,18 +225,41 @@ public final class Recorder {
         queue.add(new Job(idx, fut));
     }
 
-    private static Frame encode(NativeImage image, float q) throws IOException {
+    private static Frame encode(NativeImage image, float q, int outHeight) throws IOException {
         int w = image.getWidth(), h = image.getHeight();
-        BufferedImage bi = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        int tw = w, th = h;
+        if (outHeight > 0 && h > outHeight) {
+            th = outHeight & ~1;
+            tw = Math.max(2, (int) Math.round(w * (double) th / h)) & ~1;
+        }
+        BufferedImage bi = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
         int[] px = ((DataBufferInt) bi.getRaster().getDataBuffer()).getData();
-        for (int y = 0; y < h; y++) {
-            int row = y * w;
-            for (int x = 0; x < w; x++) {
-                int c = image.getColor(x, y); // ABGR
-                px[row + x] = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        if (tw == w && th == h) {
+            for (int y = 0; y < h; y++) {
+                int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    int c = image.getColor(x, y); // ABGR
+                    px[row + x] = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+                }
+            }
+        } else {
+            // Verkleinern mit 2x2-Mittelung (weniger Treppenstufen)
+            for (int y = 0; y < th; y++) {
+                int sy = (int) ((long) y * h / th);
+                int sy2 = Math.min(h - 1, sy + 1);
+                for (int x = 0; x < tw; x++) {
+                    int sx = (int) ((long) x * w / tw);
+                    int sx2 = Math.min(w - 1, sx + 1);
+                    int c0 = image.getColor(sx, sy), c1 = image.getColor(sx2, sy);
+                    int c2 = image.getColor(sx, sy2), c3 = image.getColor(sx2, sy2);
+                    int r = ((c0 & 0xFF) + (c1 & 0xFF) + (c2 & 0xFF) + (c3 & 0xFF)) >> 2;
+                    int g = (((c0 >> 8) & 0xFF) + ((c1 >> 8) & 0xFF) + ((c2 >> 8) & 0xFF) + ((c3 >> 8) & 0xFF)) >> 2;
+                    int b = (((c0 >> 16) & 0xFF) + ((c1 >> 16) & 0xFF) + ((c2 >> 16) & 0xFF) + ((c3 >> 16) & 0xFF)) >> 2;
+                    px[y * tw + x] = (r << 16) | (g << 8) | b;
+                }
             }
         }
-        ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(1024, w * h / 8));
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(1024, tw * th / 8));
         ImageWriter wr = ImageIO.getImageWritersByFormatName("jpeg").next();
         try (ImageOutputStream ios = ImageIO.createImageOutputStream(bos)) {
             ImageWriteParam p = wr.getDefaultWriteParam();
@@ -171,7 +270,7 @@ public final class Recorder {
         } finally {
             wr.dispose();
         }
-        return new Frame(bos.toByteArray(), w, h);
+        return new Frame(bos.toByteArray(), tw, th);
     }
 
     /** Schreibt die kodierten Bilder der Reihe nach; verpasste Bilder werden wiederholt, damit das Tempo stimmt. */
@@ -193,9 +292,10 @@ public final class Recorder {
                 }
                 try {
                     if (avi == null) {
-                        avi = new AviWriter(dir.resolve("video.avi").toFile(), f.width(), f.height(), recFps);
+                        avi = new AviWriter(videoFile.toFile(), f.width(), f.height(), recFps, recAudio);
                     }
                     if (f.width() != avi.width() || f.height() != avi.height()) continue;
+                    drainAudio(avi);
                     if (last == null) next = j.index();
                     while (next < j.index()) {
                         if (!avi.writeFrame(last)) { full = true; break; }
@@ -217,11 +317,25 @@ public final class Recorder {
         } finally {
             if (avi != null) {
                 try {
+                    drainAudio(avi);
+                } catch (IOException ex) {
+                    ex.printStackTrace();
+                }
+                try {
                     avi.close();
                 } catch (IOException ex) {
                     ex.printStackTrace();
                 }
             }
+        }
+    }
+
+    /** Schreibt aufgelaufene Tonstuecke in das AVI (Ton vor dem ersten Videobild wird verworfen). */
+    private static void drainAudio(AviWriter avi) throws IOException {
+        AudioChunk c;
+        while ((c = audioQueue.poll()) != null) {
+            if (c.endNanos() <= cutoffNanos) continue;
+            avi.writeAudio(c.data());
         }
     }
 
@@ -249,6 +363,7 @@ public final class Recorder {
         }
         if (state != State.RECORDING) return;
         state = State.FINISHING;
+        userPaused = false;
         final Path d = dir;
         Thread t = new Thread(() -> {
             finish();

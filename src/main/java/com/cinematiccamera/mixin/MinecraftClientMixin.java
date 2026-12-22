@@ -1,7 +1,6 @@
 package com.cinematiccamera.mixin;
 
 import com.cinematiccamera.CinematicCamera;
-import com.cinematiccamera.RecordingScreen;
 import com.cinematiccamera.recording.Recorder;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.DeathScreen;
@@ -18,14 +17,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(MinecraftClient.class)
 public abstract class MinecraftClientMixin {
     // Waehrend der Cinematic Camera keine GUIs (Inventar, Chat, ESC-Menue ...).
-    // Ausnahmen: Aufnahme-Menue (F9), Todesbildschirm und Bildschirme beim Verlassen/Laden der Welt.
+    // Auch das Aufnahme-Menue oeffnet sich in der Fahrt nicht (F9 startet/stoppt dort direkt). Ausnahmen: Todesbildschirm und Bildschirme beim Verlassen/Laden der Welt.
     @Inject(method = "setScreen", at = @At("HEAD"), cancellable = true)
     private void ccam$blockScreens(Screen screen, CallbackInfo ci) {
         if (!CinematicCamera.active || screen == null) return;
         MinecraftClient mc = (MinecraftClient) (Object) this;
         if (mc.world == null || mc.player == null) return;
-        if (screen instanceof RecordingScreen
-                || screen instanceof DeathScreen
+        if (screen instanceof DeathScreen
                 || screen instanceof TitleScreen
                 || screen instanceof DisconnectedScreen
                 || screen instanceof ProgressScreen

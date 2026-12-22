@@ -14,6 +14,8 @@ public class CinematicCameraClient implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        Settings.load();
+
         KeyBinding toggle = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.cinematiccamera.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F8,
                 "key.categories.cinematiccamera"));
@@ -22,6 +24,9 @@ public class CinematicCameraClient implements ClientModInitializer {
                 "key.categories.cinematiccamera"));
         menuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.cinematiccamera.menu", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F9,
+                "key.categories.cinematiccamera"));
+        KeyBinding pauseKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.cinematiccamera.pause", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F10,
                 "key.categories.cinematiccamera"));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -33,11 +38,20 @@ public class CinematicCameraClient implements ClientModInitializer {
             }
             while (menuKey.wasPressed()) {
                 Recorder.State st = Recorder.state;
-                if (st == Recorder.State.RECORDING || st == Recorder.State.COUNTDOWN) {
-                    Recorder.stop(client);
-                } else if (st == Recorder.State.IDLE && client.currentScreen == null && client.world != null) {
+                if (CinematicCamera.active) {
+                    // In der Kamerafahrt oeffnet sich kein Menue: F9 startet/stoppt die Aufnahme direkt.
+                    if (st == Recorder.State.IDLE) {
+                        Recorder.start(client);
+                    } else if (st == Recorder.State.RECORDING || st == Recorder.State.COUNTDOWN) {
+                        Recorder.stop(client);
+                    }
+                } else if (client.currentScreen == null && client.world != null
+                        && st != Recorder.State.FINISHING) {
                     client.setScreen(new RecordingScreen());
                 }
+            }
+            while (pauseKey.wasPressed()) {
+                Recorder.togglePause(client);
             }
             Recorder.tick(client);
             if (CinematicCamera.active && (client.world == null || client.player == null)) {
@@ -45,6 +59,9 @@ public class CinematicCameraClient implements ClientModInitializer {
             }
         });
 
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> Recorder.stopBlocking());
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            Recorder.stopBlocking();
+            Settings.save();
+        });
     }
 }

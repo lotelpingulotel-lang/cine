@@ -1,8 +1,5 @@
 package com.cinematiccamera.recording;
 
-import javax.sound.sampled.AudioFormat;
-import javax.sound.sampled.AudioSystem;
-import javax.sound.sampled.DataLine;
 import javax.sound.sampled.TargetDataLine;
 import java.io.File;
 import java.io.IOException;
@@ -10,38 +7,36 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.function.BiConsumer;
 
-/** Nimmt das Standard-Mikrofon als WAV (44,1 kHz, 16 Bit, Mono) auf. */
+/** Nimmt das Mikrofon als WAV auf und gibt die Daten zusaetzlich an das Video weiter. */
 final class WavRecorder {
     private static final int RATE = 44100;
 
     private final TargetDataLine line;
     private final RandomAccessFile file;
+    private final BiConsumer<byte[], Long> sink;
     private final Thread thread;
     private volatile boolean running = true;
     private long bytes = 0;
 
-    private WavRecorder(TargetDataLine line, RandomAccessFile file) {
+    private WavRecorder(TargetDataLine line, RandomAccessFile file, BiConsumer<byte[], Long> sink) {
         this.line = line;
         this.file = file;
+        this.sink = sink;
         this.thread = new Thread(this::loop, "ccam-mic");
         this.thread.setDaemon(true);
         this.thread.start();
     }
 
-    static WavRecorder start(File out) throws Exception {
-        AudioFormat fmt = new AudioFormat(RATE, 16, 1, true, false);
-        DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
-        if (!AudioSystem.isLineSupported(info)) {
-            throw new IllegalStateException("Kein Mikrofon gefunden");
-        }
-        TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
-        line.open(fmt);
+    static WavRecorder start(File out, int device, BiConsumer<byte[], Long> sink) throws Exception {
+        TargetDataLine line = Mic.open(device);
         RandomAccessFile f = new RandomAccessFile(out, "rw");
         f.setLength(0);
         f.write(new byte[44]);
         line.start();
-        return new WavRecorder(line, f);
+        return new WavRecorder(line, f, sink);
     }
 
     private void loop() {
@@ -50,8 +45,11 @@ final class WavRecorder {
             while (running) {
                 int n = line.read(buf, 0, buf.length);
                 if (n > 0) {
+                    Mic.applyGain(buf, n);
+                    MicMonitor.feed(buf, n);
                     file.write(buf, 0, n);
                     bytes += n;
+                    if (sink != null) sink.accept(Arrays.copyOf(buf, n), System.nanoTime());
                 }
             }
         } catch (IOException ex) {

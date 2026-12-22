@@ -1,6 +1,7 @@
 {
   "key.cinematiccamera.toggle": "Toggle Cinematic Camera",
   "key.cinematiccamera.auto": "Toggle Automatic Shot Change",
-  "key.cinematiccamera.menu": "Recording Menu",
+  "key.cinematiccamera.menu": "Recording Menu / Start-Stop in Camera Ride",
+  "key.cinematiccamera.pause": "Pause Recording",
   "key.categories.cinematiccamera": "Cinematic Camera"
 }
